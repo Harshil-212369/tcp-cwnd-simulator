@@ -1,0 +1,325 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TCP Congestion Window Simulator</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600&family=Source+Serif+4:wght@600&display=swap" rel="stylesheet">
+<style>
+/* VOICE: exam-desk tool, calm and exact, like a textbook figure you can turn knobs on.
+   IDEA: Kurose Fig 3.53 / Tanenbaum's Tahoe plot, but live.
+   PICTURE: the cwnd-vs-round chart, large, Tahoe red and Reno blue, ssthresh dashed.
+   COLOUR and TYPE: white, ink #121212, red #e3120b (Tahoe), blue #1f5fa8 (Reno); Source Serif 4 + Inter.
+   LAYOUT: chart first, controls beside it on wide screens, below on phones; round table last. */
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#10191e);--ink:light-dark(#121212,#e8eef1);--mute:light-dark(#5a6670,#9fb0ba);--rule:light-dark(#d5dde2,#2a3a44);--panel:light-dark(#e3ecf0,#17242b);--red:light-dark(#e3120b,#ff5a4f);--blue:light-dark(#1f5fa8,#6aa8ee);--grey:light-dark(#8a959c,#7c8b94)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Inter,system-ui,sans-serif;overflow-x:clip}
+h1,h2{font-family:"Source Serif 4",Georgia,serif;font-weight:600;line-height:1.1;text-wrap:balance;margin:0}
+.band{padding:clamp(20px,3vw,40px) max(4vw,16px)}
+.fig{position:relative;min-height:360px}.fig>svg{position:absolute;inset:0;width:100%;height:100%}
+.scroll{overflow-x:auto}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<style>
+.top{border-top:6px solid var(--red);max-width:1240px;margin:0 auto}
+.top h1{font-size:clamp(26px,3.4vw,40px)}
+.top p{color:var(--mute);margin:6px 0 0;max-width:70ch}
+.grid{display:grid;grid-template-columns:minmax(0,1fr) 320px;gap:24px;max-width:1240px;margin:0 auto}
+@media(max-width:900px){.grid{grid-template-columns:minmax(0,1fr)}}
+.legend{display:flex;flex-wrap:wrap;gap:6px 18px;font-size:14px;margin:0 0 8px}
+.legend span{display:inline-flex;align-items:center;gap:6px}
+.sw{width:22px;height:0;border-top:3px solid}
+.sum{font-size:15px;margin:10px 0 0;padding:10px 12px;background:var(--panel);border-radius:6px}
+.sum b{font-weight:600}
+form{background:var(--panel);border-radius:8px;padding:16px;display:grid;gap:12px;align-content:start}
+label{display:grid;gap:4px;font-size:14px;font-weight:600}
+label small{font-weight:400;color:var(--mute)}
+input,select{font:16px Inter,system-ui,sans-serif;padding:8px 10px;min-height:44px;border:1px solid var(--rule);border-radius:6px;background:var(--bg);color:var(--ink);width:100%}
+input:focus,select:focus,button:focus{outline:3px solid var(--blue);outline-offset:1px}
+.row2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.chk{display:flex;gap:14px;flex-wrap:wrap;font-weight:600;font-size:14px}
+.chk label{display:flex;align-items:center;gap:6px}
+.chk input{width:20px;min-height:20px}
+.presets{display:flex;flex-wrap:wrap;gap:8px}
+button{font:600 14px Inter,system-ui,sans-serif;min-height:44px;padding:0 12px;border-radius:6px;border:1px solid var(--rule);background:var(--bg);color:var(--ink);cursor:pointer}
+button:hover{border-color:var(--blue)}
+details{font-size:14px}details summary{cursor:pointer;font-weight:600}
+</style>
+<header class="band top">
+  <h1>TCP congestion window: Tahoe vs Reno</h1>
+  <p>Set the first ssthresh, where the network drops a packet, and the loss type. The graph, the ssthresh line, and the sending rate update as you type.</p>
+</header>
+
+<section class="band" style="padding-top:0">
+  <div class="grid">
+    <div>
+      <div class="legend" id="legend"></div>
+      <div class="fig"><svg id="chart" role="img" aria-label="cwnd versus transmission round"></svg></div>
+      <div class="sum" id="sum"></div>
+    </div>
+    <form id="f" autocomplete="off">
+      <div class="presets">
+        <button type="button" data-p="mine">Sawtooth example</button>
+        <button type="button" data-p="kurose">Kurose &amp; Ross Fig. 3.53</button>
+        <button type="button" data-p="to">Timeouts only</button>
+      </div>
+      <div class="chk">
+        <label><input type="checkbox" id="showT" checked> Tahoe</label>
+        <label><input type="checkbox" id="showR" checked> Reno</label>
+      </div>
+      <div class="row2">
+        <label>Initial cwnd <small>MSS</small><input type="number" id="cw0" min="1" max="64" value="1"></label>
+        <label>Initial ssthresh <small>MSS</small><input type="number" id="ss0" min="1" max="128" value="4"></label>
+      </div>
+      <label>Loss model
+        <select id="mode">
+          <option value="limit">Network limit: loss when cwnd reaches it</option>
+          <option value="manual">Manual: I list the loss rounds</option>
+        </select>
+      </label>
+      <div class="row2" id="limitBox">
+        <label>Network limit <small>MSS</small><input type="number" id="lim" min="2" max="128" value="8"></label>
+        <label>Loss type
+          <select id="ltype">
+            <option value="d">3 dup ACKs</option>
+            <option value="t">Timeout</option>
+            <option value="a">Alternate</option>
+          </select>
+        </label>
+      </div>
+      <label id="manBox" hidden>Loss rounds <small>d = 3 dup ACKs, t = timeout. Example: 7d, 15t, 22d</small>
+        <input type="text" id="man" value="7d, 15t, 22d">
+      </label>
+      <label>Rounds to show<input type="number" id="N" min="6" max="80" value="24"></label>
+      <div class="row2">
+        <label>MSS <small>bytes</small><input type="number" id="mss" min="1" value="1000"></label>
+        <label>RTT <small>ms</small><input type="number" id="rtt" min="1" value="100"></label>
+      </div>
+      <label>rwnd <small>MSS, blank = no limit</small><input type="number" id="rwnd" min="1" placeholder="none"></label>
+      <details>
+        <summary>Conventions (sources differ)</summary>
+        <div style="display:grid;gap:10px;margin-top:10px">
+          <label>When cwnd = ssthresh
+            <select id="eq">
+              <option value="ca">Congestion avoidance (RFC 5681)</option>
+              <option value="ss">Slow start (cwnd &le; ssthresh variant)</option>
+            </select>
+          </label>
+          <label>Slow start overshoot
+            <select id="cap">
+              <option value="1">Stop at ssthresh (4 to 5 if ssthresh = 5)</option>
+              <option value="0">Always double (4 to 8)</option>
+            </select>
+          </label>
+          <label>Reno after 3 dup ACKs
+            <select id="r3">
+              <option value="0">cwnd = new ssthresh (textbook figures)</option>
+              <option value="1">cwnd = new ssthresh + 3 (RFC 5681)</option>
+            </select>
+          </label>
+        </div>
+      </details>
+    </form>
+  </div>
+</section>
+
+<style>
+.tbl{max-width:1240px;margin:0 auto}
+.tbl h2{font-size:24px;margin-bottom:10px}
+table{border-collapse:collapse;width:100%;font-size:14px;font-variant-numeric:tabular-nums}
+th,td{padding:6px 8px;border-bottom:1px solid var(--rule);text-align:right;white-space:nowrap}
+th{font-weight:600;border-bottom:2px solid var(--ink)}
+td.l,th.l{text-align:left}
+.ev{font-weight:600}
+.tT{color:var(--red)}.tR{color:var(--blue)}
+.rules{max-width:1240px;margin:0 auto;font-size:15px}
+.rules h2{font-size:24px;margin-bottom:8px}
+.rules ul{margin:0;padding-left:20px;max-width:75ch}
+</style>
+<section class="band tbl">
+  <h2>Round by round</h2>
+  <div class="scroll"><table id="tab"></table></div>
+</section>
+<section class="band rules">
+  <h2>Rules the simulator applies</h2>
+  <ul>
+    <li>cwnd below ssthresh: double each RTT (slow start). Otherwise +1 MSS each RTT (congestion avoidance).</li>
+    <li>Any loss: ssthresh = floor(cwnd / 2) first.</li>
+    <li>Timeout: cwnd = 1 for both. 3 dup ACKs: Tahoe cwnd = 1; Reno cwnd = new ssthresh (fast recovery).</li>
+    <li>Data in flight = min(cwnd, rwnd). Sending rate = min(cwnd, rwnd) x MSS x 8 / RTT.</li>
+    <li>"Network limit" stands in for the bottleneck: once the window reaches it the router queue overflows and a packet is dropped. To match a problem that states when losses happen, switch the loss model to Manual.</li>
+  </ul>
+</section>
+
+<style>
+.foot{max-width:1240px;margin:0 auto;font-size:14px;color:var(--mute);border-top:1px solid var(--rule)}
+.foot a{color:var(--blue)}
+</style>
+<footer class="band foot">
+  <p style="margin:0 0 6px">Built by <b style="color:var(--ink)">Harshil Suthar</b> &middot; Source: <a href="https://github.com/Harshil-212369/tcp-cwnd-simulator">github.com/Harshil-212369/tcp-cwnd-simulator</a></p>
+  <p style="margin:0">A study aid, not official course material. References: J. Kurose &amp; K. Ross, <i>Computer Networking: A Top-Down Approach</i>, 8th ed., Section 3.7; A. Tanenbaum &amp; D. Wetherall, <i>Computer Networks</i>, 5th ed., Section 6.5.10; RFC 5681, TCP Congestion Control.</p>
+</footer>
+
+<script>
+{
+const $ = id => document.getElementById(id);
+const ids = ['cw0','ss0','mode','lim','ltype','man','N','mss','rtt','rwnd','eq','cap','r3','showT','showR'];
+const presets = {
+  mine:{cw0:1,ss0:4,mode:'limit',lim:8,ltype:'d',N:24},
+  kurose:{cw0:1,ss0:8,mode:'manual',man:'8d',N:15,eq:'ca',cap:'1',r3:'0'},
+  to:{cw0:1,ss0:8,mode:'limit',lim:12,ltype:'t',N:30}
+};
+
+function readP(){
+  const n = (id, d) => { const v = parseInt($(id).value, 10); return Number.isFinite(v) && v > 0 ? v : d; };
+  const manual = {};
+  $('man').value.split(/[\s,;]+/).forEach(tok => {
+    const m = /^(\d+)\s*([dt])$/i.exec(tok);
+    if (m) manual[+m[1]] = m[2].toLowerCase();
+  });
+  return {cw0:n('cw0',1), ss0:n('ss0',4), mode:$('mode').value, lim:n('lim',8), ltype:$('ltype').value,
+    manual, N:Math.min(n('N',24),80), mss:n('mss',1000), rtt:n('rtt',100), rwnd:n('rwnd',0),
+    eq:$('eq').value, cap:$('cap').value === '1', r3:$('r3').value === '1'};
+}
+
+function sim(variant, p){
+  let cw = p.cw0, ss = p.ss0, losses = 0;
+  const rows = [];
+  const inSS = () => p.eq === 'ss' ? cw <= ss : cw < ss;
+  for (let r = 1; r <= p.N; r++){
+    const eff = p.rwnd ? Math.min(cw, p.rwnd) : cw;
+    const phase = inSS() ? 'Slow start' : 'Cong. avoid.';
+    let loss = null;
+    if (p.mode === 'limit'){
+      if (eff >= p.lim) loss = p.ltype === 'a' ? (losses % 2 ? 't' : 'd') : p.ltype;
+    } else if (p.manual[r]) loss = p.manual[r];
+    rows.push({r, cw, eff, ss, phase, loss});
+    if (loss){
+      losses++;
+      ss = Math.max(1, Math.floor(cw / 2));
+      cw = (loss === 't' || variant === 'T') ? 1 : ss + (p.r3 ? 3 : 0);
+    } else if (inSS()){
+      let next = cw * 2;
+      if (p.cap && cw < ss && next > ss) next = ss;
+      cw = next;
+    } else cw = cw + 1;
+  }
+  return rows;
+}
+
+function stats(rows, p){
+  const avg = rows.reduce((a, x) => a + x.eff, 0) / rows.length;
+  const L = rows.filter(x => x.loss).map(x => x.r);
+  const gaps = L.slice(1).map((x, i) => x - L[i]);
+  const tail = gaps.slice(-2);
+  const period = tail.length === 2 && tail[0] === tail[1] ? tail[0] : null;
+  return {avg, rate: avg * p.mss * 8 / (p.rtt / 1000), L, period};
+}
+
+const fmtRate = bps => bps >= 1e6 ? (bps / 1e6).toFixed(2) + ' Mbps' : (bps / 1e3).toFixed(0) + ' kbps';
+
+let state = null;
+function draw(){
+  if (!state) return;
+  const s = $('chart'), W = s.clientWidth, H = s.clientHeight;
+  if (!W || !H) return;
+  const {p, T, R, showT, showR} = state;
+  const narrow = W < 520;
+  const m = {l:40, r:12, t:14, b:38};
+  const all = [...(showT ? T : []), ...(showR ? R : [])];
+  const ymax = Math.max(4, p.mode === 'limit' ? p.lim : 0, ...all.map(x => Math.max(x.cw, x.ss))) + 1;
+  const x = r => m.l + (r - 1) * (W - m.l - m.r) / Math.max(1, p.N - 1);
+  const y = v => H - m.b - v * (H - m.t - m.b) / ymax;
+  let g = '';
+  const yStep = ymax > 40 ? 10 : ymax > 16 ? 4 : ymax > 8 ? 2 : 1;
+  for (let v = 0; v <= ymax; v += yStep){
+    g += `<line x1="${m.l}" x2="${W - m.r}" y1="${y(v)}" y2="${y(v)}" stroke="var(--rule)"/>`;
+    g += `<text x="${m.l - 6}" y="${y(v) + 4}" text-anchor="end" font-size="12" fill="var(--mute)">${v}</text>`;
+  }
+  const xStep = Math.ceil(p.N / (narrow ? 8 : 16));
+  for (let r = 1; r <= p.N; r += xStep)
+    g += `<text x="${x(r)}" y="${H - m.b + 16}" text-anchor="middle" font-size="12" fill="var(--mute)">${r}</text>`;
+  g += `<text x="${(W + m.l) / 2}" y="${H - 4}" text-anchor="middle" font-size="12" fill="var(--mute)">Transmission round (RTT)</text>`;
+  g += `<text transform="translate(12 ${(H - m.b) / 2}) rotate(-90)" text-anchor="middle" font-size="12" fill="var(--mute)">cwnd (MSS)</text>`;
+  if (p.mode === 'limit'){
+    g += `<line x1="${m.l}" x2="${W - m.r}" y1="${y(p.lim)}" y2="${y(p.lim)}" stroke="var(--grey)" stroke-dasharray="2 4" stroke-width="1.5"/>`;
+    g += `<text x="${W - m.r - 4}" y="${y(p.lim) + 16}" text-anchor="end" font-size="12" fill="var(--grey)">network limit</text>`;
+  }
+  if (p.rwnd){
+    g += `<line x1="${m.l}" x2="${W - m.r}" y1="${y(p.rwnd)}" y2="${y(p.rwnd)}" stroke="var(--grey)" stroke-dasharray="8 4"/>`;
+    g += `<text x="${m.l + 4}" y="${y(p.rwnd) - 6}" font-size="12" fill="var(--grey)">rwnd</text>`;
+  }
+  const series = (rows, col, off, w) => {
+    let out = '';
+    const step = rows.map((d, i) => `${i ? 'H' + x(d.r) + ' V' : 'M' + x(d.r) + ' '}${y(d.ss) + off}`).join(' ');
+    out += `<path d="${step}" fill="none" stroke="${col}" stroke-dasharray="6 5" stroke-width="1.5" opacity=".7"/>`;
+    out += `<polyline points="${rows.map(d => x(d.r) + ',' + y(d.cw)).join(' ')}" fill="none" stroke="${col}" stroke-width="${w}" stroke-linejoin="round"/>`;
+    rows.forEach(d => {
+      out += `<circle cx="${x(d.r)}" cy="${y(d.cw)}" r="${(narrow ? 2.5 : 3.5) + (w > 3 ? 2 : 0)}" fill="${col}"/>`;
+      if (d.loss) out += `<text x="${x(d.r)}" y="${y(d.cw) - 9}" text-anchor="middle" font-size="13" font-weight="600" fill="${col}">${d.loss === 't' ? 'TO' : '×'}</text>`;
+    });
+    return out;
+  };
+  if (showT) g += series(T, 'var(--red)', 0, showR ? 6 : 2.5);
+  if (showR) g += series(R, 'var(--blue)', showT ? 2 : 0, 2.5);
+  s.innerHTML = g;
+}
+const ro = new ResizeObserver(draw);
+ro.observe($('chart'));
+
+function render(){
+  const p = readP();
+  $('limitBox').hidden = p.mode !== 'limit';
+  $('manBox').hidden = p.mode !== 'manual';
+  const T = sim('T', p), R = sim('R', p);
+  const showT = $('showT').checked, showR = $('showR').checked;
+  state = {p, T, R, showT, showR};
+  $('legend').innerHTML =
+    (showT ? '<span><i class="sw" style="border-color:var(--red)"></i>Tahoe cwnd</span>' : '') +
+    (showR ? '<span><i class="sw" style="border-color:var(--blue)"></i>Reno cwnd</span>' : '') +
+    '<span><i class="sw" style="border-top-style:dashed;border-color:var(--grey)"></i>ssthresh (each variant\'s colour)</span>' +
+    '<span>× = 3 dup ACKs, TO = timeout</span>';
+  const line = (name, cls, rows) => {
+    const st = stats(rows, p);
+    return `<div><b class="${cls}">${name}:</b> losses at rounds ${st.L.length ? st.L.join(', ') : 'none'}` +
+      `${st.period ? `, repeating every <b>${st.period}</b> rounds` : ''}; average window ${st.avg.toFixed(2)} MSS, average rate <b>${fmtRate(st.rate)}</b>.</div>`;
+  };
+  const same = T.every((t, i) => t.cw === R[i].cw);
+  $('sum').innerHTML = (showT ? line('Tahoe', 'tT', T) : '') + (showR ? line('Reno', 'tR', R) : '') +
+    (showT && showR && same ? '<div style="margin-top:4px"><b>Tahoe and Reno are identical here</b>: every loss is a timeout (or there is none), and both variants restart at 1 after a timeout. The thick red line sits under the blue one.</div>' : '') +
+    `<div style="color:var(--mute);margin-top:4px">Rate per round = min(cwnd, rwnd) × ${p.mss} B × 8 / ${p.rtt} ms.</div>`;
+  const ev = d => d.loss ? (d.loss === 't' ? 'Timeout' : '3 dup ACKs') : '';
+  let h = '<thead><tr><th>Round</th>' +
+    (showT ? '<th class="tT">Tahoe cwnd</th><th class="tT">ssthresh</th><th class="l tT">Phase</th><th class="l tT">Event</th>' : '') +
+    (showR ? '<th class="tR">Reno cwnd</th><th class="tR">ssthresh</th><th class="l tR">Phase</th><th class="l tR">Event</th>' : '') +
+    (showT ? '<th>Tahoe rate</th>' : '') + (showR ? '<th>Reno rate</th>' : '') + '</tr></thead><tbody>';
+  const rate = d => fmtRate(d.eff * p.mss * 8 / (p.rtt / 1000));
+  T.forEach((t, i) => {
+    const r = R[i];
+    h += `<tr><td>${t.r}</td>` +
+      (showT ? `<td>${t.cw}</td><td>${t.ss}</td><td class="l">${t.phase}</td><td class="l ev tT">${ev(t)}</td>` : '') +
+      (showR ? `<td>${r.cw}</td><td>${r.ss}</td><td class="l">${r.phase}</td><td class="l ev tR">${ev(r)}</td>` : '') +
+      (showT ? `<td>${rate(t)}</td>` : '') + (showR ? `<td>${rate(r)}</td>` : '') + '</tr>';
+  });
+  $('tab').innerHTML = h + '</tbody>';
+  draw();
+  try { localStorage.setItem('cwndsim-public', JSON.stringify(Object.fromEntries(ids.map(k => [k, $(k).type === 'checkbox' ? $(k).checked : $(k).value])))); } catch (e) {}
+}
+
+function apply(o){
+  Object.entries(o).forEach(([k, v]) => { const el = $(k); if (!el) return; if (el.type === 'checkbox') el.checked = !!v; else el.value = v; });
+}
+document.querySelectorAll('[data-p]').forEach(b => b.addEventListener('click', () => { apply(presets[b.dataset.p]); render(); }));
+$('f').addEventListener('input', render);
+$('f').addEventListener('change', render);
+$('f').addEventListener('submit', e => e.preventDefault());
+try { const saved = JSON.parse(localStorage.getItem('cwndsim-public') || 'null'); if (saved) apply(saved); } catch (e) {}
+render();
+}
+</script>
+</body>
+</html>
